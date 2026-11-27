@@ -573,6 +573,16 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
         self.get_internal(key, None)
     }
 
+    #[inline]
+    fn search_window(&self, center: usize, radius: usize) -> std::ops::Range<usize> {
+        let start = center.saturating_sub(radius);
+        let end = center
+            .saturating_add(radius)
+            .saturating_add(1)
+            .min(self.data.len());
+        start..end
+    }
+
     #[inline(always)]
     fn get_internal(&self, key: K, mut metrics: Option<&mut LocalMetrics>) -> Option<usize> {
         self.get_internal_fast(key, &mut metrics)
@@ -589,29 +599,27 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
         let eps0 = self.epsilon;
         let eps1 = self.segment_max_err[sidx].max(eps0);
 
-        let start0 = i.saturating_sub(eps0);
-        let end0 = (i + eps0 + 1).min(self.data.len());
+        let window = self.search_window(i, eps0);
         if let Some(m) = metrics.as_mut() {
-            m.window_probes_total += end0 - start0;
+            m.window_probes_total += window.len();
         }
-        if let Some(pos) = self.search_slice(&self.data[start0..end0], key) {
+        if let Some(pos) = self.search_slice(&self.data[window.clone()], key) {
             if let Some(m) = metrics.as_mut() {
                 m.hits_in_window_queries += 1;
             }
-            return Some(start0 + pos);
+            return Some(window.start + pos);
         }
 
         if eps1 == eps0 {
             return None;
         }
 
-        let start1 = i.saturating_sub(eps1);
-        let end1 = (i + eps1 + 1).min(self.data.len());
+        let window = self.search_window(i, eps1);
         if let Some(m) = metrics.as_mut() {
             m.fallback_used += 1;
         }
-        if let Some(pos) = self.search_slice(&self.data[start1..end1], key) {
-            return Some(start1 + pos);
+        if let Some(pos) = self.search_slice(&self.data[window.clone()], key) {
+            return Some(window.start + pos);
         }
         None
     }
@@ -1156,4 +1164,12 @@ mod tests {
         let idx128 = PGMIndex::new(data, 128);
         assert!(idx16.segment_count() >= idx128.segment_count());
     }
+}
+#[test]
+fn lookup_with_maximum_epsilon() {
+    let index = PGMIndex::new(vec![1u64, 42, 100], usize::MAX);
+    assert_eq!(index.get(1), Some(0));
+    assert_eq!(index.get(42), Some(1));
+    assert_eq!(index.get(100), Some(2));
+    assert_eq!(index.get(43), None);
 }
