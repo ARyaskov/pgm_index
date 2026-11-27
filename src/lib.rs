@@ -5,7 +5,7 @@ mod pgm_index;
 // Re-export main types
 #[cfg(feature = "metrics")]
 pub use pgm_index::BuildTimings;
-pub use pgm_index::{BuildError, Key, PGMIndex, PGMStats, Segment};
+pub use pgm_index::{BuildError, Key, PGMIndex, PGMStats, Segment, UnsortedQueries};
 
 /// Attempt to initialize the global Rayon pool with at least four threads.
 ///

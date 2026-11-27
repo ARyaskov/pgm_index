@@ -105,3 +105,42 @@ fn batch_lookups_replace_results_without_reallocating_reserved_storage() {
     assert!(results.is_empty());
     assert_eq!(results.as_ptr(), allocation);
 }
+
+#[test]
+fn sorted_batches_match_first_positions_and_preserve_results_on_invalid_order() {
+    use pgm_index::UnsortedQueries;
+
+    let mut data: Vec<_> = (1..=20_000_i64).flat_map(|n| [n * 3, n * 3]).collect();
+    data.insert(0, i64::MIN);
+    data.push(i64::MAX - 1);
+    let index = PGMIndex::new(data.clone(), 16);
+    let mut results = Vec::with_capacity(512);
+    let allocation = results.as_ptr();
+
+    let mut queries = vec![i64::MIN, -1, 0, 3, 3, 4, 6];
+    queries.extend((1..=250).map(|n| n * 239));
+    queries.extend([60_001, i64::MAX - 1, i64::MAX]);
+    let expected: Vec<_> = queries
+        .iter()
+        .map(|key| {
+            let pos = data.partition_point(|value| value < key);
+            (data.get(pos) == Some(key)).then_some(pos)
+        })
+        .collect();
+    index.get_many_sorted_into(&queries, &mut results).unwrap();
+    assert_eq!(results, expected);
+    assert_eq!(results.as_ptr(), allocation);
+
+    assert_eq!(
+        index.get_many_sorted_into(&[3, 6, 4], &mut results),
+        Err(UnsortedQueries),
+    );
+    assert_eq!(results, expected);
+    index.get_many_sorted_into(&[], &mut results).unwrap();
+    assert!(results.is_empty());
+    index
+        .get_many_sorted_into(&[i64::MAX], &mut results)
+        .unwrap();
+    assert_eq!(results, [None]);
+    assert_eq!(results.as_ptr(), allocation);
+}

@@ -86,6 +86,18 @@ impl fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
+/// A sorted batch contained keys in descending order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnsortedQueries;
+
+impl fmt::Display for UnsortedQueries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("query keys must be sorted in ascending order")
+    }
+}
+
+impl std::error::Error for UnsortedQueries {}
+
 /// Time spent in the main construction phases, excluding input creation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildTimings {
@@ -198,7 +210,7 @@ impl<K: Key> PGMIndex<K> {
         self.epsilon
     }
 
-    /// Return model statistics and cumulative batch counters when metrics are enabled.
+    /// Return model statistics and cumulative counters for batches using model lookup.
     pub fn stats(&self) -> PGMStats {
         #[cfg(feature = "metrics")]
         let totals = self.metrics.lock().unwrap().clone();
@@ -387,6 +399,28 @@ impl<K: Key> PGMIndex<K> {
         results.extend(keys.iter().map(|&key| self.get(key)));
     }
 
+    /// Replace the results with lookups for keys sorted in ascending order.
+    ///
+    /// Returns the first matching position for each key, reusing the result buffer.
+    /// An unsorted batch returns an error and leaves the buffer untouched.
+    /// This method bypasses model lookup and its metrics.
+    pub fn get_many_sorted_into(
+        &self,
+        keys: &[K],
+        results: &mut Vec<Option<usize>>,
+    ) -> Result<(), UnsortedQueries> {
+        if !keys.is_sorted() {
+            return Err(UnsortedQueries);
+        }
+        results.clear();
+        let mut cursor = keys.first().map_or(0, |&key| self.lower_bound(key));
+        results.extend(keys.iter().map(|&key| {
+            cursor += advance_sorted_cursor(&self.data[cursor..], key);
+            (self.data.get(cursor) == Some(&key)).then_some(cursor)
+        }));
+        Ok(())
+    }
+
     /// Parallel batch hit count (useful for throughput microbenchmarks).
     pub fn count_hits_parallel(&self, keys: &[K]) -> usize {
         #[cfg(feature = "metrics")]
@@ -415,6 +449,20 @@ impl<K: Key> PGMIndex<K> {
             keys.par_iter().filter(|&&k| self.get(k).is_some()).count()
         }
     }
+}
+
+fn advance_sorted_cursor<K: Key>(remaining: &[K], key: K) -> usize {
+    if remaining.first().is_none_or(|&value| value >= key) {
+        return 0;
+    }
+
+    // Exponentially bracket the first possible match without walking over large gaps.
+    let (mut low, mut high) = (1, 1usize);
+    while high < remaining.len() && remaining[high] < key {
+        low = high + 1;
+        high = high.saturating_mul(2);
+    }
+    low + remaining[low..high.min(remaining.len())].partition_point(|&value| value < key)
 }
 
 #[derive(Clone, Default, Debug)]

@@ -202,11 +202,69 @@ fn bench_small_directory(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_sorted_batch(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sorted_batch");
+    for workload in ["dense", "sparse", "duplicates"] {
+        let data = if workload == "duplicates" {
+            dataset("irregular", 500_000)
+                .into_iter()
+                .flat_map(|key| [key, key])
+                .collect()
+        } else {
+            dataset("irregular", 1_000_000)
+        };
+        let mut keys: Vec<_> = (0..LOOKUP_COUNT)
+            .map(|i| {
+                let position = match workload {
+                    "dense" => data.len() / 2 + i,
+                    "duplicates" => data.len() / 2 + i / 8,
+                    _ => i * (data.len() / LOOKUP_COUNT),
+                };
+                data[position] + (i % 2) as u64
+            })
+            .collect();
+        keys.sort_unstable();
+
+        let index = PGMIndex::new(data, EPSILON);
+        let expected: Vec<_> = index
+            .get_many(&keys)
+            .into_iter()
+            .map(|position| position.map(|i| index.data()[i]))
+            .collect();
+        let mut results = Vec::with_capacity(keys.len());
+        index.get_many_sorted_into(&keys, &mut results).unwrap();
+        assert!(
+            results
+                .iter()
+                .map(|p| p.map(|i| index.data()[i]))
+                .eq(expected)
+        );
+
+        group.throughput(Throughput::Elements(keys.len() as u64));
+        group.bench_function(BenchmarkId::new(workload, "independent"), |b| {
+            b.iter(|| {
+                index.get_many_into(black_box(&keys), &mut results);
+                black_box(&results);
+            });
+        });
+        group.bench_function(BenchmarkId::new(workload, "cursor"), |b| {
+            b.iter(|| {
+                index
+                    .get_many_sorted_into(black_box(&keys), &mut results)
+                    .unwrap();
+                black_box(&results);
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_lookup,
     bench_batch,
     bench_build,
-    bench_small_directory
+    bench_small_directory,
+    bench_sorted_batch
 );
 criterion_main!(benches);

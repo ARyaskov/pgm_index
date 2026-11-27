@@ -37,6 +37,8 @@ input without panicking. Parallel lookups use Rayon and preserve query order.
 Use `PGMIndex::try_from_arc` to index an existing `Arc<[K]>` without copying keys.
 Use `get_many_into` or `get_many_parallel_into` to reuse the same result vector
 across batches.
+For ascending queries, `get_many_sorted_into` can reuse the previous search
+position and returns the first occurrence of each matching key.
 
 Use `lower_bound` or `upper_bound` for insertion positions, `equal_range` for
 positions of duplicate keys, and `range` to borrow a slice between key bounds.
