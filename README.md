@@ -34,6 +34,7 @@ Input keys must be nonempty and sorted in ascending order. Duplicates are
 allowed. Exact lookup can return any matching position. Epsilon is the target
 prediction error used to build the model. Use `PGMIndex::try_new` to report invalid
 input without panicking. Parallel lookups use Rayon and preserve query order.
+Use `PGMIndex::try_from_arc` to index an existing `Arc<[K]>` without copying keys.
 Use `get_many_into` or `get_many_parallel_into` to reuse the same result vector
 across batches.
 

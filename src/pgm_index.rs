@@ -118,17 +118,33 @@ impl<K: Key> PGMIndex<K> {
 
     /// Build an index, returning an error for invalid input.
     pub fn try_new(data: Vec<K>, epsilon: usize) -> Result<Self, BuildError> {
+        Self::try_build(data, epsilon)
+    }
+
+    /// Build an index using an existing shared slice without copying its keys.
+    ///
+    /// The keys must be nonempty and sorted in ascending order, and epsilon
+    /// must be positive.
+    pub fn try_from_arc(data: Arc<[K]>, epsilon: usize) -> Result<Self, BuildError> {
+        Self::try_build(data, epsilon)
+    }
+
+    fn try_build(
+        data: impl AsRef<[K]> + Into<Arc<[K]>>,
+        epsilon: usize,
+    ) -> Result<Self, BuildError> {
         if epsilon == 0 {
             return Err(BuildError::ZeroEpsilon);
         }
-        if data.is_empty() {
+        let keys = data.as_ref();
+        if keys.is_empty() {
             return Err(BuildError::EmptyData);
         }
-        if !data.is_sorted() {
+        if !keys.is_sorted() {
             return Err(BuildError::UnsortedData);
         }
 
-        let data: Arc<[K]> = Arc::from(data);
+        let data = data.into();
 
         let model = Arc::new(Model::build(&data, epsilon));
         Ok(Self {

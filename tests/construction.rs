@@ -1,4 +1,5 @@
 use pgm_index::{BuildError, PGMIndex};
+use std::sync::Arc;
 
 #[test]
 fn fallible_construction_checks_inputs() {
@@ -18,6 +19,31 @@ fn fallible_construction_checks_inputs() {
     let index = PGMIndex::try_new(vec![1u64, 1, 2], 1).unwrap();
     assert_eq!(index.data(), &[1, 1, 2]);
     assert_eq!(index.epsilon(), 1);
+}
+
+#[test]
+fn indexes_share_supplied_keys_and_validate_them() {
+    let data: Arc<[u64]> = Arc::from([1, 3, 5, 7]);
+    let narrow = PGMIndex::try_from_arc(Arc::clone(&data), 1).unwrap();
+    let wide = PGMIndex::try_from_arc(Arc::clone(&data), 64).unwrap();
+    assert_eq!(narrow.data().as_ptr(), data.as_ptr());
+    assert_eq!(wide.data().as_ptr(), data.as_ptr());
+    drop(data);
+    assert_eq!(narrow.get(5), Some(2));
+    assert_eq!(wide.get(5), Some(2));
+
+    assert_eq!(
+        PGMIndex::try_from_arc(Arc::from([1u64]), 0).unwrap_err(),
+        BuildError::ZeroEpsilon,
+    );
+    assert_eq!(
+        PGMIndex::try_from_arc(Arc::<[u64]>::from([]), 1).unwrap_err(),
+        BuildError::EmptyData,
+    );
+    assert_eq!(
+        PGMIndex::try_from_arc(Arc::from([2u64, 1]), 1).unwrap_err(),
+        BuildError::UnsortedData,
+    );
 }
 
 #[cfg(feature = "serde")]
