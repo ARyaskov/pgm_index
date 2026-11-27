@@ -39,7 +39,7 @@
 mod pgm_index;
 
 // Re-export main types
-pub use pgm_index::{Key, PGMIndex, PGMStats, Segment};
+pub use pgm_index::{BuildError, Key, PGMIndex, PGMStats, Segment};
 
 /// Attempt to initialize the global Rayon pool with at least four threads.
 ///

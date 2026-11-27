@@ -124,3 +124,13 @@ There is a more optimized for single-threaded execution implementation of the PG
 ## 📜 License
 
 MIT
+
+## Upgrading
+
+Use `data()` and `epsilon()` to read the index inputs. To handle invalid inputs without
+panicking, use `PGMIndex::try_new`.
+
+With the `serde` feature, snapshots contain a version, the sorted keys, and epsilon.
+Loading builds and validates a fresh model. Legacy JSON snapshots still load. For
+legacy binary snapshots, open them with the previous version and export the sorted keys
+and epsilon before upgrading.

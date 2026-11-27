@@ -7,6 +7,7 @@ use num_traits::ToPrimitive;
 use rayon::prelude::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::sync::Arc;
 
 type Idx = usize;
@@ -122,11 +123,31 @@ pub struct SegmentLookupConfig {
     pub bins: usize,
 }
 
+/// Invalid input supplied when building an index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildError {
+    ZeroEpsilon,
+    EmptyData,
+    UnsortedData,
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ZeroEpsilon => "epsilon must be > 0",
+            Self::EmptyData => "data must not be empty",
+            Self::UnsortedData => "data must be sorted",
+        })
+    }
+}
+
+impl std::error::Error for BuildError {}
+
 #[derive(Debug)]
 pub struct PGMIndex<K: Key> {
-    pub epsilon: usize,
-    pub data: Arc<[K]>,
-    #[cfg(any(feature = "serde", debug_assertions))]
+    epsilon: usize,
+    data: Arc<[K]>,
+    #[cfg(debug_assertions)]
     segments: Vec<Segment<K>>,
     segment_min_key: Vec<K>,
     segment_max_key: Vec<K>,
@@ -148,7 +169,7 @@ impl<K: Key> Clone for PGMIndex<K> {
         Self {
             epsilon: self.epsilon,
             data: self.data.clone(),
-            #[cfg(any(feature = "serde", debug_assertions))]
+            #[cfg(debug_assertions)]
             segments: self.segments.clone(),
             segment_min_key: self.segment_min_key.clone(),
             segment_max_key: self.segment_max_key.clone(),
@@ -169,10 +190,26 @@ impl<K: Key> Clone for PGMIndex<K> {
 
 #[allow(private_bounds)]
 impl<K: Key + WindowSearch> PGMIndex<K> {
+    /// Build an index over nonempty keys sorted in ascending order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the input is empty, unsorted, or epsilon is zero.
     pub fn new(data: Vec<K>, epsilon: usize) -> Self {
-        assert!(epsilon > 0, "epsilon must be > 0");
-        assert!(!data.is_empty(), "data must not be empty");
-        assert!(is_sorted(&data), "data must be sorted");
+        Self::try_new(data, epsilon).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Build an index, returning an error for invalid input.
+    pub fn try_new(data: Vec<K>, epsilon: usize) -> Result<Self, BuildError> {
+        if epsilon == 0 {
+            return Err(BuildError::ZeroEpsilon);
+        }
+        if data.is_empty() {
+            return Err(BuildError::EmptyData);
+        }
+        if !data.is_sorted() {
+            return Err(BuildError::UnsortedData);
+        }
 
         let data: Arc<[K]> = Arc::from(data.into_boxed_slice());
 
@@ -213,7 +250,7 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
         let index = Self {
             epsilon,
             data,
-            #[cfg(any(feature = "serde", debug_assertions))]
+            #[cfg(debug_assertions)]
             segments,
             segment_min_key,
             segment_max_key,
@@ -233,7 +270,17 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
         #[cfg(debug_assertions)]
         index.verify_segments_debug();
 
-        index
+        Ok(index)
+    }
+
+    /// The indexed keys in ascending order.
+    pub fn data(&self) -> &[K] {
+        &self.data
+    }
+
+    /// The target prediction error used to build the index.
+    pub fn epsilon(&self) -> usize {
+        self.epsilon
     }
 
     pub fn stats(&self) -> PGMStats {
@@ -516,9 +563,9 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
     }
     pub fn memory_usage(&self) -> usize {
         let data_bytes = self.data.len() * std::mem::size_of::<K>();
-        #[cfg(any(feature = "serde", debug_assertions))]
+        #[cfg(debug_assertions)]
         let seg_bytes = self.segment_min_key.len() * std::mem::size_of::<Segment<K>>();
-        #[cfg(not(any(feature = "serde", debug_assertions)))]
+        #[cfg(not(debug_assertions))]
         let seg_bytes = 0usize;
         let soa_bytes = self.segment_min_key.len() * std::mem::size_of::<K>()
             + self.segment_max_key.len() * std::mem::size_of::<K>()
@@ -758,10 +805,6 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
                 .count()
         }
     }
-}
-
-fn is_sorted<K: Ord>(data: &[K]) -> bool {
-    data.windows(2).all(|w| w[0] <= w[1])
 }
 
 #[derive(Clone, Default, Debug)]
@@ -1077,65 +1120,40 @@ fn search_window_scalar_unrolled<K: Key>(slice: &[K], key: K) -> Option<usize> {
 #[cfg(feature = "serde")]
 mod serde_impl {
     use super::*;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserializer, Serializer, de};
+
+    const SNAPSHOT_VERSION: u32 = 1;
 
     #[derive(Serialize, Deserialize)]
-    struct PGMIndexSerde<K: Key> {
+    struct Snapshot<D> {
+        #[serde(default)]
+        version: Option<u32>,
         epsilon: usize,
-        data: Vec<K>,
-        segments: Vec<Segment<K>>,
-        segment_max_err: Vec<usize>,
-        segment_lookup: Vec<usize>,
-        lookup_scale: f64,
-        min_key_i128: i128,
-        key_scale_shift: u32,
+        data: D,
     }
 
     impl<K: Key + WindowSearch + Serialize> Serialize for PGMIndex<K> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let tmp = PGMIndexSerde {
-                epsilon: self.epsilon,
-                data: self.data.to_vec(),
-                segments: self.segments.clone(),
-                segment_max_err: self.segment_max_err.clone(),
-                segment_lookup: self.segment_lookup.clone(),
-                lookup_scale: self.lookup_scale,
-                min_key_i128: self.min_key_i128,
-                key_scale_shift: self.key_scale_shift,
-            };
-            tmp.serialize(serializer)
+            Snapshot {
+                version: Some(SNAPSHOT_VERSION),
+                epsilon: self.epsilon(),
+                data: self.data(),
+            }
+            .serialize(serializer)
         }
     }
 
     impl<'de, K: Key + WindowSearch + Deserialize<'de>> Deserialize<'de> for PGMIndex<K> {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            let tmp = PGMIndexSerde::<K>::deserialize(deserializer)?;
-            let (
-                segment_min_key,
-                segment_max_key,
-                segment_slope,
-                segment_intercept,
-                segment_start_idx,
-                segment_end_idx,
-            ) = PGMIndex::<K>::segment_soa_from(&tmp.segments);
-            Ok(PGMIndex {
-                epsilon: tmp.epsilon,
-                data: Arc::from(tmp.data.into_boxed_slice()),
-                segments: tmp.segments,
-                segment_min_key,
-                segment_max_key,
-                segment_slope,
-                segment_intercept,
-                segment_start_idx,
-                segment_end_idx,
-                segment_max_err: tmp.segment_max_err,
-                segment_lookup: tmp.segment_lookup,
-                lookup_scale: tmp.lookup_scale,
-                min_key_i128: tmp.min_key_i128,
-                key_scale_shift: tmp.key_scale_shift,
-                #[cfg(feature = "metrics")]
-                metrics: std::sync::Mutex::new(MetricsTotals::default()),
-            })
+            let snapshot = Snapshot::<Vec<K>>::deserialize(deserializer)?;
+            if let Some(version) = snapshot.version
+                && version != SNAPSHOT_VERSION
+            {
+                return Err(de::Error::custom(format_args!(
+                    "unsupported PGM index snapshot version {version}"
+                )));
+            }
+            Self::try_new(snapshot.data, snapshot.epsilon).map_err(de::Error::custom)
         }
     }
 }
