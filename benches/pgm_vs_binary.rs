@@ -163,5 +163,42 @@ fn bench_build(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_lookup, bench_batch, bench_build);
+fn bench_small_directory(c: &mut Criterion) {
+    let mut group = c.benchmark_group("route_small");
+    for blocks in [2, 4, 8, 16, 32] {
+        let data: Vec<u64> = (0..blocks * 256)
+            .map(|n| n * 2 + (n / 256) * 1_000_000)
+            .collect();
+        let index = PGMIndex::new(data.clone(), 4);
+        let keys = queries(&data, LOOKUP_COUNT, 50);
+        assert_eq!(
+            index.get_many(&keys),
+            keys.iter()
+                .map(|key| data.binary_search(key).ok())
+                .collect::<Vec<_>>()
+        );
+        eprintln!(
+            "route_small/{blocks}: {} segments, {} model bytes",
+            index.segment_count(),
+            index.memory_usage() - std::mem::size_of_val(data.as_slice()),
+        );
+        group.throughput(Throughput::Elements(keys.len() as u64));
+        group.bench_function(BenchmarkId::new("lookup", blocks), |b| {
+            b.iter(|| {
+                for &key in black_box(&keys) {
+                    black_box(index.get(key));
+                }
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_lookup,
+    bench_batch,
+    bench_build,
+    bench_small_directory
+);
 criterion_main!(benches);

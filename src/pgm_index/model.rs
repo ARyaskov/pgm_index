@@ -2,6 +2,8 @@ use super::Key;
 use rayon::prelude::*;
 use std::mem::size_of;
 
+const DIRECT_SEGMENT_LIMIT: usize = 16;
+
 #[derive(Debug)]
 pub(super) struct Model<K> {
     scale: KeyScale,
@@ -86,14 +88,18 @@ impl<K: Key> Model<K> {
 
     #[inline]
     fn segment_for_key(&self, key: K, key_i128: i128) -> usize {
-        if self.lookup.is_empty() {
+        let max_keys = &self.segments.max_keys;
+        if max_keys.len() == 1 {
             return 0;
         }
-        let x = self.scale.coordinate(key_i128);
-        let bin = ((x * self.lookup_scale) as usize).min(self.lookup.len() - 2);
-        let start = self.lookup[bin];
-        let end = self.lookup[bin + 1].max(start + 1);
-        let max_keys = &self.segments.max_keys;
+        let (start, end) = if self.lookup.is_empty() {
+            (0, max_keys.len())
+        } else {
+            let x = self.scale.coordinate(key_i128);
+            let bin = ((x * self.lookup_scale) as usize).min(self.lookup.len() - 2);
+            let start = self.lookup[bin];
+            (start, self.lookup[bin + 1].max(start + 1))
+        };
         let relative = max_keys[start..end].partition_point(|&max_key| max_key < key);
         let index = (start + relative).min(max_keys.len() - 1);
         if index > 0 && key < self.segments.min_keys[index] {
@@ -203,7 +209,7 @@ fn predict_index(delta: f64, slope: f64, start: usize, end: usize) -> usize {
 }
 
 fn make_lookup_table<K: Key>(max_keys: &[K], scale: KeyScale) -> (Vec<usize>, f64) {
-    if max_keys.len() == 1 {
+    if max_keys.len() <= DIRECT_SEGMENT_LIMIT {
         return (Vec::new(), 0.0);
     }
 
@@ -225,4 +231,33 @@ fn make_lookup_table<K: Key>(max_keys: &[K], scale: KeyScale) -> (Vec<usize>, f6
         })
         .collect();
     (lut, lookup_scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_models_route_without_a_directory() {
+        for (count, has_directory) in [
+            (DIRECT_SEGMENT_LIMIT, false),
+            (DIRECT_SEGMENT_LIMIT + 1, true),
+        ] {
+            let maxima: Vec<_> = (1..=count as u64).map(|n| n * 100).collect();
+            let scale = KeyScale::new(0, *maxima.last().unwrap());
+            let (lookup, _) = make_lookup_table(&maxima, scale);
+            assert_eq!(!lookup.is_empty(), has_directory);
+        }
+
+        let keys: Vec<_> = (0..512_u64)
+            .map(|n| n * 2 + (n / 256) * 1_000_000)
+            .collect();
+        let model = Model::build(&keys, 4);
+        assert!((2..=DIRECT_SEGMENT_LIMIT).contains(&model.segment_count()));
+        assert!(model.lookup.is_empty());
+        for (i, &key) in keys.iter().enumerate() {
+            let (center, measured_error) = model.predict(key);
+            assert!(center.abs_diff(i) <= measured_error);
+        }
+    }
 }
