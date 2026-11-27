@@ -25,6 +25,8 @@ fn main() {
 
     assert_eq!(index.get(9), Some(1));
     assert_eq!(index.get_many(&[12, 7]), vec![Some(2), None]);
+    assert_eq!(index.lower_bound(7), 1);
+    assert_eq!(index.range(9..=12), &[9, 12]);
 }
 ```
 
@@ -32,6 +34,9 @@ Input keys must be nonempty and sorted in ascending order. Duplicates are
 allowed. Exact lookup can return any matching position. Epsilon is the target
 prediction error used to build the model. Use `PGMIndex::try_new` to report invalid
 input without panicking. Parallel lookups use Rayon and preserve query order.
+
+Use `lower_bound` or `upper_bound` for insertion positions, `equal_range` for
+positions of duplicate keys, and `range` to borrow a slice between key bounds.
 
 ## Benchmarks
 

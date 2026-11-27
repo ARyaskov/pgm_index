@@ -12,6 +12,7 @@ use rayon::prelude::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::ops::{Bound, Range, RangeBounds};
 use std::sync::Arc;
 
 type Idx = usize;
@@ -183,8 +184,69 @@ impl<K: Key> PGMIndex<K> {
         self.lookup(key, None)
     }
 
+    /// Return the first position whose key is greater than or equal to `key`.
+    ///
+    /// Returns `data().len()` if there is no such key.
+    pub fn lower_bound(&self, key: K) -> usize {
+        self.partition_point(key, |value| value < key)
+    }
+
+    /// Return the first position whose key is strictly greater than `key`.
+    ///
+    /// Returns `data().len()` if there is no such key.
+    pub fn upper_bound(&self, key: K) -> usize {
+        self.partition_point(key, |value| value <= key)
+    }
+
+    /// Return the positions of all equal keys, or an empty range at the insertion point.
+    pub fn equal_range(&self, key: K) -> Range<usize> {
+        let start = self.lower_bound(key);
+        let end = if self.data.get(start) == Some(&key) {
+            self.upper_bound(key)
+        } else {
+            start
+        };
+        start..end
+    }
+
+    /// Borrow the keys between the given bounds. Reversed bounds give an empty slice.
+    pub fn range(&self, bounds: impl RangeBounds<K>) -> &[K] {
+        let start = match bounds.start_bound() {
+            Bound::Included(&key) => self.lower_bound(key),
+            Bound::Excluded(&key) => self.upper_bound(key),
+            Bound::Unbounded => 0,
+        };
+        let end = match bounds.end_bound() {
+            Bound::Included(&key) => self.upper_bound(key),
+            Bound::Excluded(&key) => self.lower_bound(key),
+            Bound::Unbounded => self.data.len(),
+        };
+        &self.data[start..end.max(start)]
+    }
+
     #[inline]
-    fn search_window(&self, center: usize, radius: usize) -> std::ops::Range<usize> {
+    fn partition_point(&self, key: K, precedes: impl Fn(K) -> bool) -> usize {
+        if !precedes(self.data[0]) {
+            return 0;
+        }
+        if precedes(self.data[self.data.len() - 1]) {
+            return self.data.len();
+        }
+
+        let (center, max_error) = self.model.predict(key);
+        let window = self.search_window(center, self.epsilon.max(max_error));
+        let candidates = if window.start > 0 && !precedes(self.data[window.start - 1]) {
+            0..window.start
+        } else if window.end < self.data.len() && precedes(self.data[window.end]) {
+            window.end + 1..self.data.len()
+        } else {
+            window
+        };
+        candidates.start + self.data[candidates].partition_point(|&value| precedes(value))
+    }
+
+    #[inline]
+    fn search_window(&self, center: usize, radius: usize) -> Range<usize> {
         let start = center.saturating_sub(radius);
         let end = center
             .saturating_add(radius)
