@@ -1,179 +1,123 @@
-//! Criterion benchmark comparing PGM-Index vs binary search
+//! Criterion comparisons on fixed datasets with controlled hit rates.
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use pgm_index::PGMIndex;
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use rayon::prelude::*;
+use std::hint::black_box;
 
-fn bench_single_lookups(c: &mut Criterion) {
-    let mut group = c.benchmark_group("single_lookups");
-
-    for size in [10_000, 100_000, 1_000_000].iter() {
-        let data: Vec<u64> = (0..*size as u64).collect();
-        let mut rng = StdRng::seed_from_u64(42);
-        let queries: Vec<u64> = (0..1000).map(|_| rng.gen_range(0..*size as u64)).collect();
-
-        group.throughput(Throughput::Elements(queries.len() as u64));
-
-        // Binary search baseline
-        group.bench_with_input(
-            BenchmarkId::new("binary_search", size),
-            &(&data, &queries),
-            |b, (data, queries)| {
-                b.iter(|| {
-                    for &query in queries.iter() {
-                        black_box(data.binary_search(&query));
-                    }
+fn datasets(size: usize) -> [(&'static str, Vec<u64>); 3] {
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut key = 0;
+    [
+        ("linear", (0..size as u64).map(|n| n * 2).collect()),
+        (
+            "irregular",
+            (0..size)
+                .map(|_| {
+                    key += rng.gen_range(1..=256) * 2;
+                    key
                 })
-            },
-        );
+                .collect(),
+        ),
+        (
+            "clustered",
+            (0..size as u64)
+                .map(|n| n * 2 + (n / 128) * 1_000_000)
+                .collect(),
+        ),
+    ]
+}
 
-        // PGM-Index with different epsilon values
-        for epsilon in [32, 64, 128] {
+fn queries(data: &[u64], count: usize, hit_every: usize) -> Vec<u64> {
+    let mut rng = StdRng::seed_from_u64(43);
+    (0..count)
+        .map(|n| {
+            let key = data[rng.gen_range(0..data.len())];
+            key + u64::from(n % hit_every != 0)
+        })
+        .collect()
+}
+
+fn bench_lookup(c: &mut Criterion) {
+    for (pattern, data) in datasets(1_000_000) {
+        let input = queries(&data, 4_096, 2);
+        let mut group = c.benchmark_group(format!("single/{pattern}"));
+        group.throughput(Throughput::Elements(input.len() as u64));
+        group.bench_function("binary", |b| {
+            b.iter(|| {
+                for &key in black_box(&input) {
+                    black_box(data.binary_search(&key).ok());
+                }
+            });
+        });
+        for epsilon in [16, 32, 128] {
             let index = PGMIndex::new(data.clone(), epsilon);
-            group.bench_with_input(
-                BenchmarkId::new(format!("pgm_eps_{}", epsilon), size),
-                &(&index, &queries),
-                |b, (index, queries)| {
-                    b.iter(|| {
-                        for &query in queries.iter() {
-                            black_box(index.get(query));
-                        }
-                    })
-                },
-            );
+            group.bench_function(BenchmarkId::new("pgm", epsilon), |b| {
+                b.iter(|| {
+                    for &key in black_box(&input) {
+                        black_box(index.get(key));
+                    }
+                });
+            });
+        }
+        group.finish();
+    }
+}
+
+fn bench_batch(c: &mut Criterion) {
+    let [_, (_, data), _] = datasets(1_000_000);
+    let index = PGMIndex::new(data.clone(), 32);
+    let mut group = c.benchmark_group("batch/irregular");
+    for size in [256, 4_096, 65_536] {
+        let keys = queries(&data, size, 2);
+        group.throughput(Throughput::Elements(size as u64));
+        group.bench_function(BenchmarkId::new("binary_serial", size), |b| {
+            b.iter(|| {
+                black_box(
+                    black_box(&keys)
+                        .iter()
+                        .map(|key| data.binary_search(key).ok())
+                        .collect::<Vec<_>>(),
+                )
+            });
+        });
+        group.bench_function(BenchmarkId::new("pgm_serial", size), |b| {
+            b.iter(|| black_box(index.get_many(black_box(&keys))));
+        });
+        group.bench_function(BenchmarkId::new("binary_parallel", size), |b| {
+            b.iter(|| {
+                black_box(
+                    black_box(&keys)
+                        .par_iter()
+                        .map(|key| data.binary_search(key).ok())
+                        .collect::<Vec<_>>(),
+                )
+            });
+        });
+        group.bench_function(BenchmarkId::new("pgm_parallel", size), |b| {
+            b.iter(|| black_box(index.get_many_parallel(black_box(&keys))));
+        });
+    }
+    group.finish();
+}
+
+fn bench_build(c: &mut Criterion) {
+    let mut group = c.benchmark_group("build");
+    for (pattern, data) in datasets(1_000_000) {
+        group.throughput(Throughput::Elements(data.len() as u64));
+        for epsilon in [16, 32, 128] {
+            group.bench_function(BenchmarkId::new(pattern, epsilon), |b| {
+                b.iter_batched(
+                    || data.clone(),
+                    |input| black_box(PGMIndex::new(input, epsilon)),
+                    BatchSize::LargeInput,
+                );
+            });
         }
     }
-
     group.finish();
 }
 
-fn bench_batch_lookups(c: &mut Criterion) {
-    let mut group = c.benchmark_group("batch_lookups");
-
-    let data: Vec<u64> = (0..1_000_000).collect();
-    let mut rng = StdRng::seed_from_u64(42);
-
-    for batch_size in [100, 1_000, 10_000].iter() {
-        let queries: Vec<u64> = (0..*batch_size)
-            .map(|_| rng.gen_range(0..1_000_000))
-            .collect();
-
-        group.throughput(Throughput::Elements(*batch_size as u64));
-
-        // Sequential binary search
-        group.bench_with_input(
-            BenchmarkId::new("binary_search_sequential", batch_size),
-            &(&data, &queries),
-            |b, (data, queries)| {
-                b.iter(|| {
-                    let results: Vec<_> = queries.iter().map(|&q| data.binary_search(&q)).collect();
-                    black_box(results);
-                })
-            },
-        );
-
-        // PGM-Index batch
-        let index = PGMIndex::new(data.clone(), 64);
-        group.bench_with_input(
-            BenchmarkId::new("pgm_batch", batch_size),
-            &(&index, &queries),
-            |b, (index, queries)| {
-                b.iter(|| {
-                    let results = index.batch_get(queries);
-                    black_box(results);
-                })
-            },
-        );
-    }
-
-    group.finish();
-}
-
-fn bench_build_time(c: &mut Criterion) {
-    let mut group = c.benchmark_group("build_time");
-
-    for size in [10_000, 100_000, 1_000_000].iter() {
-        let data: Vec<u64> = (0..*size as u64).collect();
-
-        group.throughput(Throughput::Elements(*size as u64));
-
-        for epsilon in [32, 64, 128] {
-            group.bench_with_input(
-                BenchmarkId::new(format!("pgm_eps_{}", epsilon), size),
-                &(&data, epsilon),
-                |b, (data, &epsilon)| {
-                    b.iter(|| {
-                        let index = PGMIndex::new(data.clone(), epsilon);
-                        black_box(index);
-                    })
-                },
-            );
-        }
-    }
-
-    group.finish();
-}
-
-fn bench_different_data_patterns(c: &mut Criterion) {
-    let mut group = c.benchmark_group("data_patterns");
-    group.sample_size(20); // Fewer samples for slower benchmarks
-
-    let size = 100_000;
-    let mut rng = StdRng::seed_from_u64(42);
-    let queries: Vec<u64> = (0..1000).map(|_| rng.gen_range(0..size)).collect();
-
-    // Different data patterns
-    let patterns = vec![
-        ("sequential", (0..size).collect::<Vec<u64>>()),
-        ("gaps_10x", (0..size).map(|i| i * 10).collect::<Vec<u64>>()),
-        ("random_sorted", {
-            let mut v: Vec<u64> = (0..size).map(|_| rng.gen_range(0..size * 10)).collect();
-            v.sort();
-            v.dedup();
-            v.truncate(size as usize);
-            v
-        }),
-    ];
-
-    for (pattern_name, data) in patterns {
-        group.throughput(Throughput::Elements(queries.len() as u64));
-
-        // Binary search
-        group.bench_with_input(
-            BenchmarkId::new("binary_search", pattern_name),
-            &(&data, &queries),
-            |b, (data, queries)| {
-                b.iter(|| {
-                    for &query in queries.iter() {
-                        black_box(data.binary_search(&query));
-                    }
-                })
-            },
-        );
-
-        // PGM-Index
-        let index = PGMIndex::new(data.clone(), 64);
-        group.bench_with_input(
-            BenchmarkId::new("pgm_index", pattern_name),
-            &(&index, &queries),
-            |b, (index, queries)| {
-                b.iter(|| {
-                    for &query in queries.iter() {
-                        black_box(index.get(query));
-                    }
-                })
-            },
-        );
-    }
-
-    group.finish();
-}
-
-criterion_group!(
-    benches,
-    bench_single_lookups,
-    bench_batch_lookups,
-    bench_build_time,
-    bench_different_data_patterns
-);
+criterion_group!(benches, bench_lookup, bench_batch, bench_build);
 criterion_main!(benches);
