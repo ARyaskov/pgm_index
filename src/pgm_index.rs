@@ -312,9 +312,16 @@ impl<K: Key> PGMIndex<K> {
 
     /// Look up keys in parallel, preserving their input order.
     pub fn get_many_parallel(&self, keys: &[K]) -> Vec<Option<usize>> {
+        let mut results = Vec::with_capacity(keys.len());
+        self.get_many_parallel_into(keys, &mut results);
+        results
+    }
+
+    /// Replace the results with parallel lookups in input order, reusing capacity.
+    pub fn get_many_parallel_into(&self, keys: &[K], results: &mut Vec<Option<usize>>) {
         #[cfg(feature = "metrics")]
         {
-            let mut results = vec![None; keys.len()];
+            results.resize(keys.len(), None);
             let metrics = results
                 .par_iter_mut()
                 .zip(keys)
@@ -324,31 +331,31 @@ impl<K: Key> PGMIndex<K> {
                 })
                 .reduce(LookupMetrics::default, LookupMetrics::merge);
             self.add_metrics(metrics);
-            results
         }
         #[cfg(not(feature = "metrics"))]
-        {
-            keys.par_iter().map(|&key| self.get(key)).collect()
-        }
+        keys.par_iter()
+            .map(|&key| self.get(key))
+            .collect_into_vec(results);
     }
 
     /// Look up keys sequentially, preserving their input order.
     pub fn get_many(&self, keys: &[K]) -> Vec<Option<usize>> {
-        let mut out = Vec::with_capacity(keys.len());
-        #[cfg(feature = "metrics")]
-        let mut local = LookupMetrics::default();
-        for &k in keys {
-            #[cfg(feature = "metrics")]
-            let res = self.lookup(k, Some(&mut local));
-            #[cfg(not(feature = "metrics"))]
-            let res = self.get(k);
-            out.push(res);
-        }
+        let mut results = Vec::with_capacity(keys.len());
+        self.get_many_into(keys, &mut results);
+        results
+    }
+
+    /// Replace the results with sequential lookups in input order, reusing capacity.
+    pub fn get_many_into(&self, keys: &[K], results: &mut Vec<Option<usize>>) {
+        results.clear();
         #[cfg(feature = "metrics")]
         {
+            let mut local = LookupMetrics::default();
+            results.extend(keys.iter().map(|&key| self.lookup(key, Some(&mut local))));
             self.add_metrics(local);
         }
-        out
+        #[cfg(not(feature = "metrics"))]
+        results.extend(keys.iter().map(|&key| self.get(key)));
     }
 
     /// Parallel batch hit count (useful for throughput microbenchmarks).

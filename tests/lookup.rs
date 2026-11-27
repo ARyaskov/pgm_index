@@ -81,3 +81,27 @@ fn model_keeps_dense_clusters_across_the_u64_domain_compact() {
         );
     }
 }
+
+#[test]
+fn batch_lookups_replace_results_without_reallocating_reserved_storage() {
+    let index = PGMIndex::new(vec![10u64, 20, 30, 40], 2);
+    let mut results = Vec::with_capacity(8);
+    let allocation = results.as_ptr();
+
+    results.extend([Some(100); 8]);
+    index.get_many_into(&[40, 5, 10], &mut results);
+    assert_eq!(results, [Some(3), None, Some(0)]);
+    assert_eq!(results.as_ptr(), allocation);
+
+    index.get_many_parallel_into(&[5, 20, 10, 20], &mut results);
+    assert_eq!(results, [None, Some(1), Some(0), Some(1)]);
+    assert_eq!(results.as_ptr(), allocation);
+
+    index.get_many_into(&[], &mut results);
+    assert!(results.is_empty());
+    index.get_many_parallel_into(&[30], &mut results);
+    assert_eq!(results, [Some(2)]);
+    index.get_many_parallel_into(&[], &mut results);
+    assert!(results.is_empty());
+    assert_eq!(results.as_ptr(), allocation);
+}
