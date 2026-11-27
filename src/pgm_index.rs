@@ -209,15 +209,17 @@ impl<K: Key> PGMIndex<K> {
     /// Return the first position whose key is greater than or equal to `key`.
     ///
     /// Returns `data().len()` if there is no such key.
+    #[inline]
     pub fn lower_bound(&self, key: K) -> usize {
-        self.partition_point(key, |value| value < key)
+        self.data.partition_point(|&value| value < key)
     }
 
     /// Return the first position whose key is strictly greater than `key`.
     ///
     /// Returns `data().len()` if there is no such key.
+    #[inline]
     pub fn upper_bound(&self, key: K) -> usize {
-        self.partition_point(key, |value| value <= key)
+        self.data.partition_point(|&value| value <= key)
     }
 
     /// Return the positions of all equal keys, or an empty range at the insertion point.
@@ -244,27 +246,6 @@ impl<K: Key> PGMIndex<K> {
             Bound::Unbounded => self.data.len(),
         };
         &self.data[start..end.max(start)]
-    }
-
-    #[inline]
-    fn partition_point(&self, key: K, precedes: impl Fn(K) -> bool) -> usize {
-        if !precedes(self.data[0]) {
-            return 0;
-        }
-        if precedes(self.data[self.data.len() - 1]) {
-            return self.data.len();
-        }
-
-        let (center, max_error) = self.model.predict(key);
-        let window = self.search_window(center, self.epsilon.max(max_error));
-        let candidates = if window.start > 0 && !precedes(self.data[window.start - 1]) {
-            0..window.start
-        } else if window.end < self.data.len() && precedes(self.data[window.end]) {
-            window.end + 1..self.data.len()
-        } else {
-            window
-        };
-        candidates.start + self.data[candidates].partition_point(|&value| precedes(value))
     }
 
     #[inline]
