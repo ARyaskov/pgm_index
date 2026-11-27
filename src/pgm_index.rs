@@ -54,8 +54,14 @@ pub struct PGMStats {
     pub segments: usize,
     pub avg_segment_size: f64,
     pub memory_bytes: usize,
+    /// Batch queries resolved in their initial prediction window.
     pub hits_in_window_queries: usize,
+    /// Sum of initial window lengths for batch queries, saturated at `usize::MAX`.
+    ///
+    /// This counts candidate positions rather than comparisons. Queries outside
+    /// the indexed key range contribute zero.
     pub window_probes_total: usize,
+    /// Batch queries that used an expanded window or searched outside the window.
     pub fallback_used: usize,
 }
 
@@ -264,11 +270,11 @@ impl<K: Key> PGMIndex<K> {
         let (center, max_err) = self.model.predict(key);
         let mut window = self.search_window(center, self.epsilon);
         if let Some(m) = metrics.as_deref_mut() {
-            m.window_probes_total += window.len();
+            m.window_probes_total = m.window_probes_total.saturating_add(window.len());
         }
         if let Some(pos) = window::search(&self.data[window.clone()], key) {
             if let Some(m) = metrics {
-                m.hits_in_window_queries += 1;
+                m.hits_in_window_queries = m.hits_in_window_queries.saturating_add(1);
             }
             return Some(window.start + pos);
         }
@@ -279,7 +285,7 @@ impl<K: Key> PGMIndex<K> {
             used_fallback = true;
             if let Some(pos) = window::search(&self.data[window.clone()], key) {
                 if let Some(m) = metrics {
-                    m.fallback_used += 1;
+                    m.fallback_used = m.fallback_used.saturating_add(1);
                 }
                 return Some(window.start + pos);
             }
@@ -296,7 +302,7 @@ impl<K: Key> PGMIndex<K> {
         if let Some(m) = metrics
             && (used_fallback || !outside.is_empty())
         {
-            m.fallback_used += 1;
+            m.fallback_used = m.fallback_used.saturating_add(1);
         }
         self.data[outside.clone()]
             .binary_search(&key)
@@ -385,9 +391,13 @@ struct LookupMetrics {
 #[cfg(feature = "metrics")]
 impl LookupMetrics {
     fn merge(mut self, other: Self) -> Self {
-        self.hits_in_window_queries += other.hits_in_window_queries;
-        self.window_probes_total += other.window_probes_total;
-        self.fallback_used += other.fallback_used;
+        self.hits_in_window_queries = self
+            .hits_in_window_queries
+            .saturating_add(other.hits_in_window_queries);
+        self.window_probes_total = self
+            .window_probes_total
+            .saturating_add(other.window_probes_total);
+        self.fallback_used = self.fallback_used.saturating_add(other.fallback_used);
         self
     }
 }
@@ -482,5 +492,31 @@ mod tests {
         assert!(Arc::ptr_eq(&index.data, &copy.data));
         assert!(Arc::ptr_eq(&index.model, &copy.model));
         assert_eq!(copy.get(5), Some(1));
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn query_counters_saturate_locally_and_when_merging_batches() {
+        let index = PGMIndex::new(vec![1u64, 3, 5], usize::MAX);
+        let mut local = LookupMetrics {
+            hits_in_window_queries: usize::MAX,
+            window_probes_total: usize::MAX - 1,
+            fallback_used: usize::MAX,
+        };
+        assert_eq!(index.lookup(3, Some(&mut local)), Some(1));
+        assert_eq!(local.window_probes_total, usize::MAX);
+        assert_eq!(local.hits_in_window_queries, usize::MAX);
+
+        index.add_metrics(local);
+        assert_eq!(index.get_many(&[3, 4]), [Some(1), None]);
+        assert_eq!(index.get_many_parallel(&[1, 7]), [Some(0), None]);
+        index.add_metrics(LookupMetrics {
+            fallback_used: 1,
+            ..LookupMetrics::default()
+        });
+        let stats = index.stats();
+        assert_eq!(stats.window_probes_total, usize::MAX);
+        assert_eq!(stats.hits_in_window_queries, usize::MAX);
+        assert_eq!(stats.fallback_used, usize::MAX);
     }
 }
