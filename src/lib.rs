@@ -41,14 +41,14 @@ mod pgm_index;
 // Re-export main types
 pub use pgm_index::{Key, PGMIndex, PGMStats, Segment};
 
-// --- rayon global pool init: at least 4 threads ---
-use std::sync::Once;
-static RAYON_INIT: Once = Once::new();
-
-/// Ensure Rayon global thread-pool is initialized with at least 4 threads.
+/// Attempt to initialize the global Rayon pool with at least four threads.
+///
+/// Call this before using Rayon if your application wants this policy.
+/// An already initialized pool is left in place.
 pub fn init_rayon_min_threads() {
+    static RAYON_INIT: std::sync::Once = std::sync::Once::new();
     RAYON_INIT.call_once(|| {
-        let n = std::cmp::max(4, num_cpus::get());
+        let n = std::thread::available_parallelism().map_or(4, |count| count.get().max(4));
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(n)
             .build_global();

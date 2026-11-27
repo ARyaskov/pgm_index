@@ -3,12 +3,6 @@
 //! A high-performance implementation of the Piecewise Geometric Model (PGM) Index
 //! with SIMD optimizations and parallel processing.
 
-#[cfg(feature = "jemalloc")]
-use jemallocator::Jemalloc;
-#[cfg(feature = "jemalloc")]
-#[global_allocator]
-static GLOBAL: Jemalloc = Jemalloc;
-
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
 #[cfg(feature = "serde")]
@@ -180,12 +174,8 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
         assert!(!data.is_empty(), "data must not be empty");
         assert!(is_sorted(&data), "data must be sorted");
 
-        // Ensure global Rayon pool with at least 4 threads
-        crate::init_rayon_min_threads();
-
         let data: Arc<[K]> = Arc::from(data.into_boxed_slice());
 
-        // Use global Rayon pool for parallel iterators
         let (
             segments,
             segment_max_err,
