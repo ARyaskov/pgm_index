@@ -1,26 +1,3 @@
-[build]
-rustflags = [
-    "-C", "target-cpu=native"
-]
-
-[target.x86_64-unknown-linux-gnu]
-rustflags = [
-    "-C", "target-cpu=native",
-    "-C", "target-feature=+avx2,+fma,+bmi2,+popcnt,+lzcnt,+sse4.2",
-    "-C", "link-arg=-Wl,--gc-sections",
-]
-
-[target.x86_64-pc-windows-msvc]
-rustflags = [
-    "-C", "target-cpu=native",
-    "-C", "target-feature=+avx2,+fma,+bmi2,+popcnt,+lzcnt,+sse4.2",
-]
-
-[target.aarch64-apple-darwin]
-rustflags = [
-#    "-C", "target-cpu=native" # if you'll enable "native" for aarch64, lookup on M1 will be x2-3 longer 🤷
-]
-
 [alias]
 bench-all = "bench --all-features"
 example = "run --example simple_benchmark --release"
