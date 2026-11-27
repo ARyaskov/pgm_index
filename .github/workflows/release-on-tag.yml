@@ -21,8 +21,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Authenticate to crates.io (Trusted Publishing)
         id: auth

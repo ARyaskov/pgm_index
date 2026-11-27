@@ -2,6 +2,7 @@
 name = "pgm_index"
 version = "0.3.4"
 edition = "2024"
+rust-version = "1.100"
 description = "Ultra-fast learned PGM-Index for efficient sorted key lookup with bounded error"
 license = "MIT"
 repository = "https://github.com/ARyaskov/pgm_index"
@@ -10,7 +11,6 @@ categories = ["data-structures", "algorithms", "science"]
 authors = ["Andrei Riaskov <code@riaskov.com>"]
 readme = "README.md"
 documentation = "https://docs.rs/pgm_index"
-homepage = "https://github.com/ARyaskov/pgm_index"
 
 [package.metadata.docs.rs]
 all-features = true
