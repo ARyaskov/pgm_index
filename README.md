@@ -43,14 +43,27 @@ positions of duplicate keys, and `range` to borrow a slice between key bounds.
 ```sh
 cargo run --release --example simple_benchmark
 cargo bench --bench pgm_vs_binary
+python3 scripts/benchmark_report.py
 ```
 
 The example compares serial batch outputs and checks that the results agree.
-Criterion measures construction, individual lookup, and serial and parallel
-batch throughput separately. It uses fixed datasets with linear, irregular,
-and clustered spacing. Lookup queries contain equal proportions of hits and
-misses, and each comparison uses the same output type. The construction
-benchmark excludes cloning the input. Compare runs on the same machine
+Criterion measures construction, exact lookup, lower bounds, and serial and
+parallel batch throughput. Exact lookup and lower bounds cover datasets of
+4,096 to 1,000,000 keys with 10%, 50%, and 90% target hit rates. Each comparison
+uses identical queries and output types. Construction timings exclude input
+cloning. The report estimates how many queries repay construction from median
+timings. A row shows `none` when the measured PGM lookup is as slow as or slower
+than the baseline.
+
+To measure just the dense clusters separated by a wide gap and print diagnostic
+segment and fallback counts:
+
+```sh
+cargo bench --features metrics --bench pgm_vs_binary -- 'wide_clusters/65536'
+```
+
+Use a dedicated Criterion output directory for each measurement campaign to
+avoid mixing results from different builds. Compare runs on the same machine
 with the same Rayon thread count and feature flags.
 
 ## Upgrading
