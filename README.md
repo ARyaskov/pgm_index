@@ -45,8 +45,8 @@ positions of duplicate keys, and `range` to borrow a slice between key bounds.
 
 ```sh
 cargo run --release --example simple_benchmark
-cargo bench --bench pgm_vs_binary
-python3 scripts/benchmark_report.py
+python3 scripts/benchmark_report.py --run --threads 4
+python3 scripts/benchmark_report.py path/to/campaign
 ```
 
 The example compares serial batch outputs and checks that the results agree.
@@ -54,20 +54,23 @@ Criterion measures construction, exact lookup, lower bounds, and serial and
 parallel batch throughput. Exact lookup and lower bounds cover datasets of
 4,096 to 1,000,000 keys with 10%, 50%, and 90% target hit rates. Each comparison
 uses identical queries and output types. Construction timings exclude input
-cloning. The report estimates how many queries repay construction from median
-timings. A row shows `none` when the measured PGM lookup is as slow as or slower
-than the baseline.
+cloning. The report estimates how many exact lookups repay construction from
+median timings. A row shows `none` when exact lookup is as slow as or slower
+than the baseline. It shows `n/a` for lower bounds, which search the slice
+directly.
 
-To measure just the dense clusters separated by a wide gap and print diagnostic
-segment and fallback counts:
+To measure dense clusters separated by a wide gap and print segment and fallback
+counts:
 
 ```sh
-cargo bench --features metrics --bench pgm_vs_binary -- 'wide_clusters/65536'
+python3 scripts/benchmark_report.py --run --features metrics --filter 'wide_clusters/65536'
 ```
 
-Use a dedicated Criterion output directory for each measurement campaign to
-avoid mixing results from different builds. Compare runs on the same machine
-with the same Rayon thread count and feature flags.
+The runner creates a fresh directory under `target/benchmark-runs` and prints
+its path. Each report uses one completed campaign and includes its Git revision,
+Rayon thread count, and features. With the `metrics` feature,
+`PGMIndex::try_new_profiled` reports the time spent in construction phases.
+Compare runs on the same machine with the same toolchain and feature flags.
 
 ## Upgrading
 
