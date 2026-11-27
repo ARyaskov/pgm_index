@@ -58,3 +58,26 @@ fn signed_and_u32_lookups_match_binary_search() {
     let index = PGMIndex::new(unsigned.clone(), 32);
     check_results(&unsigned, &queries, &index.get_many(&queries));
 }
+
+#[test]
+fn model_keeps_dense_clusters_across_the_u64_domain_compact() {
+    let last = u64::MAX - 1;
+    let data: Vec<_> = (0..4096)
+        .map(|n| n * 2)
+        .chain((0..4096).rev().map(|n| last - n * 2))
+        .collect();
+    let index = PGMIndex::new(data.clone(), 16);
+    assert!(index.segment_count() <= 4, "{}", index.segment_count());
+
+    for key in data
+        .iter()
+        .flat_map(|&key| [key, key + 1])
+        .chain([u64::MAX / 2])
+    {
+        assert_eq!(index.get(key), data.binary_search(&key).ok());
+        assert_eq!(
+            index.lower_bound(key),
+            data.partition_point(|&value| value < key)
+        );
+    }
+}

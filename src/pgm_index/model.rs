@@ -1,4 +1,4 @@
-use super::{Key, Segment};
+use super::Key;
 use rayon::prelude::*;
 use std::mem::size_of;
 
@@ -15,26 +15,15 @@ struct SegmentTable<K> {
     min_keys: Vec<K>,
     max_keys: Vec<K>,
     slopes: Vec<f64>,
-    intercepts: Vec<f64>,
     starts: Vec<usize>,
     ends: Vec<usize>,
     errors: Vec<usize>,
 }
 
 impl<K: Key> SegmentTable<K> {
-    fn push(&mut self, segment: Segment<K>, max_error: usize) {
-        self.min_keys.push(segment.min_key);
-        self.max_keys.push(segment.max_key);
-        self.slopes.push(segment.slope);
-        self.intercepts.push(segment.intercept);
-        self.starts.push(segment.start_idx);
-        self.ends.push(segment.end_idx);
-        self.errors.push(max_error);
-    }
-
     fn heap_bytes(&self) -> usize {
         (self.min_keys.capacity() + self.max_keys.capacity()) * size_of::<K>()
-            + (self.slopes.capacity() + self.intercepts.capacity()) * size_of::<f64>()
+            + self.slopes.capacity() * size_of::<f64>()
             + (self.starts.capacity() + self.ends.capacity() + self.errors.capacity())
                 * size_of::<usize>()
     }
@@ -55,15 +44,15 @@ impl KeyScale {
     }
 
     #[inline]
-    fn coordinate(self, key: impl Key) -> f64 {
-        ((key.to_i128().unwrap() - self.origin) >> self.shift) as f64
+    fn coordinate(self, key: i128) -> f64 {
+        ((key - self.origin) >> self.shift) as f64
     }
 }
 
 impl<K: Key> Model<K> {
     pub(super) fn build(data: &[K], epsilon: usize) -> Self {
         let scale = KeyScale::new(data[0], data[data.len() - 1]);
-        let segments = fit_segments(data, epsilon, scale);
+        let segments = fit_segments(data, epsilon);
         let (lookup, lookup_scale) = make_lookup_table(&segments.max_keys, scale);
         Self {
             scale,
@@ -83,12 +72,12 @@ impl<K: Key> Model<K> {
 
     #[inline]
     pub(super) fn predict(&self, key: K) -> (usize, usize) {
-        let x = self.scale.coordinate(key);
-        let segment = self.segment_for_key(key, x);
+        let key_i128 = key.to_i128().unwrap();
+        let segment = self.segment_for_key(key, key_i128);
+        let origin = self.segments.min_keys[segment].to_i128().unwrap();
         let center = predict_index(
-            x,
+            (key_i128 - origin) as f64,
             self.segments.slopes[segment],
-            self.segments.intercepts[segment],
             self.segments.starts[segment],
             self.segments.ends[segment] - 1,
         );
@@ -96,10 +85,11 @@ impl<K: Key> Model<K> {
     }
 
     #[inline]
-    fn segment_for_key(&self, key: K, x: f64) -> usize {
+    fn segment_for_key(&self, key: K, key_i128: i128) -> usize {
         if self.lookup.is_empty() {
             return 0;
         }
+        let x = self.scale.coordinate(key_i128);
         let bin = ((x * self.lookup_scale) as usize).min(self.lookup.len() - 2);
         let start = self.lookup[bin];
         let end = self.lookup[bin + 1].max(start + 1);
@@ -114,25 +104,24 @@ impl<K: Key> Model<K> {
     }
 }
 
-fn fit_segments<K: Key>(data: &[K], epsilon: usize, scale: KeyScale) -> SegmentTable<K> {
+fn fit_segments<K: Key>(data: &[K], epsilon: usize) -> SegmentTable<K> {
     let mut segments = SegmentTable {
         min_keys: Vec::new(),
         max_keys: Vec::new(),
         slopes: Vec::new(),
-        intercepts: Vec::new(),
         starts: Vec::new(),
         ends: Vec::new(),
         errors: Vec::new(),
     };
     let epsilon = epsilon as f64;
     let mut start = 0;
-    let mut x0 = scale.coordinate(data[start]);
+    let mut origin = data[start].to_i128().unwrap();
     let mut slope_low = f64::NEG_INFINITY;
     let mut slope_high = f64::INFINITY;
     let mut i = 1;
 
     while i < data.len() {
-        let dx = scale.coordinate(data[i]) - x0;
+        let dx = (data[i].to_i128().unwrap() - origin) as f64;
         let dy = (i - start) as f64;
         if dx == 0.0 {
             if dy <= epsilon {
@@ -151,19 +140,12 @@ fn fit_segments<K: Key>(data: &[K], epsilon: usize, scale: KeyScale) -> SegmentT
         }
 
         let end = i - 1;
-        push_segment(
-            &mut segments,
-            data,
-            start,
-            end,
-            (slope_low, slope_high),
-            scale,
-        );
+        push_segment(&mut segments, data, start, end, (slope_low, slope_high));
         // Adjacent segments share their boundary point. With epsilon >= 1 the
         // first point after an anchor always fits, so the anchor advances.
         debug_assert!(end > start);
         start = end;
-        x0 = scale.coordinate(data[start]);
+        origin = data[start].to_i128().unwrap();
         slope_low = f64::NEG_INFINITY;
         slope_high = f64::INFINITY;
     }
@@ -174,7 +156,6 @@ fn fit_segments<K: Key>(data: &[K], epsilon: usize, scale: KeyScale) -> SegmentT
         start,
         data.len() - 1,
         (slope_low, slope_high),
-        scale,
     );
     segments
 }
@@ -185,23 +166,22 @@ fn push_segment<K: Key>(
     start: usize,
     end: usize,
     slopes: (f64, f64),
-    scale: KeyScale,
 ) {
     let min_key = data[start];
     let max_key = data[end];
-    let x0 = scale.coordinate(min_key);
-    let x1 = scale.coordinate(max_key);
+    let origin = min_key.to_i128().unwrap();
+    let span = (max_key.to_i128().unwrap() - origin) as f64;
     let (slope_low, slope_high) = slopes;
     let slope = if slope_low.is_finite() && slope_high.is_finite() {
         slope_low.midpoint(slope_high)
-    } else if x1 != x0 {
-        (end - start) as f64 / (x1 - x0)
+    } else if span != 0.0 {
+        (end - start) as f64 / span
     } else {
         0.0
     };
-    let intercept = start as f64 - slope * x0;
     let error = |(offset, &key): (usize, &K)| {
-        predict_index(scale.coordinate(key), slope, intercept, start, end).abs_diff(start + offset)
+        let delta = (key.to_i128().unwrap() - origin) as f64;
+        predict_index(delta, slope, start, end).abs_diff(start + offset)
     };
     let keys = &data[start..=end];
     let max_error = if keys.len() >= 50_000 {
@@ -209,22 +189,17 @@ fn push_segment<K: Key>(
     } else {
         keys.iter().enumerate().map(error).max().unwrap_or(0)
     };
-    table.push(
-        Segment {
-            min_key,
-            max_key,
-            slope,
-            intercept,
-            start_idx: start,
-            end_idx: end + 1,
-        },
-        max_error,
-    );
+    table.min_keys.push(min_key);
+    table.max_keys.push(max_key);
+    table.slopes.push(slope);
+    table.starts.push(start);
+    table.ends.push(end + 1);
+    table.errors.push(max_error);
 }
 
 #[inline]
-fn predict_index(x: f64, slope: f64, intercept: f64, start: usize, end: usize) -> usize {
-    ((slope * x + intercept) as usize).clamp(start, end)
+fn predict_index(delta: f64, slope: f64, start: usize, end: usize) -> usize {
+    start + ((slope * delta) as usize).min(end - start)
 }
 
 fn make_lookup_table<K: Key>(max_keys: &[K], scale: KeyScale) -> (Vec<usize>, f64) {
@@ -233,13 +208,17 @@ fn make_lookup_table<K: Key>(max_keys: &[K], scale: KeyScale) -> (Vec<usize>, f6
     }
 
     let bins = max_keys.len().saturating_mul(4).clamp(1024, 1 << 20);
-    let span = scale.coordinate(max_keys[max_keys.len() - 1]).max(1.0);
+    let span = scale
+        .coordinate(max_keys[max_keys.len() - 1].to_i128().unwrap())
+        .max(1.0);
     let lookup_scale = bins as f64 / span;
     let mut seg = 0;
     let lut = (0..=bins)
         .map(|bin| {
             let coordinate = bin as f64 / lookup_scale;
-            while seg + 1 < max_keys.len() && scale.coordinate(max_keys[seg]) < coordinate {
+            while seg + 1 < max_keys.len()
+                && scale.coordinate(max_keys[seg].to_i128().unwrap()) < coordinate
+            {
                 seg += 1;
             }
             seg
