@@ -1,8 +1,9 @@
-use super::Key;
+use super::{BuildError, BuildTimings, Key, measure_build};
 use rayon::prelude::*;
 use std::mem::size_of;
 
 const DIRECT_SEGMENT_LIMIT: usize = 16;
+const PARALLEL_SCAN_MIN_LEN: usize = 50_000;
 
 #[derive(Debug)]
 pub(super) struct Model<K> {
@@ -23,6 +24,30 @@ struct SegmentTable<K> {
 }
 
 impl<K: Key> SegmentTable<K> {
+    fn scan_errors(&mut self, data: &[K]) {
+        let count = self.starts.len();
+        self.errors.resize(count, 0);
+        let keys = |i: usize| &data[self.starts[i]..self.ends[i]];
+        let long_segments = (0..count)
+            .filter(|&i| keys(i).len() >= PARALLEL_SCAN_MIN_LEN)
+            .count();
+        // Only parallelize by segment when long segments can fill the pool.
+        // With fewer, let Rayon split the keys of each long segment.
+        if long_segments >= 2 && long_segments >= rayon::current_num_threads() {
+            self.errors
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, error)| {
+                    *error = scan_error(keys(i), self.slopes[i], false);
+                });
+        } else {
+            for (i, error) in self.errors.iter_mut().enumerate() {
+                let keys = keys(i);
+                *error = scan_error(keys, self.slopes[i], keys.len() >= PARALLEL_SCAN_MIN_LEN);
+            }
+        }
+    }
+
     fn heap_bytes(&self) -> usize {
         (self.min_keys.capacity() + self.max_keys.capacity()) * size_of::<K>()
             + self.slopes.capacity() * size_of::<f64>()
@@ -52,16 +77,29 @@ impl KeyScale {
 }
 
 impl<K: Key> Model<K> {
-    pub(super) fn build(data: &[K], epsilon: usize) -> Self {
+    pub(super) fn build(
+        data: &[K],
+        epsilon: usize,
+        mut timings: Option<&mut BuildTimings>,
+    ) -> Result<Self, BuildError> {
+        let mut segments = measure_build(
+            timings.as_deref_mut().map(|value| &mut value.segmentation),
+            || fit_segments(data, epsilon),
+        )?;
+        measure_build(
+            timings.as_deref_mut().map(|value| &mut value.error_scan),
+            || segments.scan_errors(data),
+        );
         let scale = KeyScale::new(data[0], data[data.len() - 1]);
-        let segments = fit_segments(data, epsilon);
-        let (lookup, lookup_scale) = make_lookup_table(&segments.max_keys, scale);
-        Self {
+        let (lookup, lookup_scale) = measure_build(timings.map(|value| &mut value.routing), || {
+            make_lookup_table(&segments.max_keys, scale)
+        });
+        Ok(Self {
             scale,
             segments,
             lookup,
             lookup_scale,
-        }
+        })
     }
 
     pub(super) fn segment_count(&self) -> usize {
@@ -110,7 +148,7 @@ impl<K: Key> Model<K> {
     }
 }
 
-fn fit_segments<K: Key>(data: &[K], epsilon: usize) -> SegmentTable<K> {
+fn fit_segments<K: Key>(data: &[K], epsilon: usize) -> Result<SegmentTable<K>, BuildError> {
     let mut segments = SegmentTable {
         min_keys: Vec::new(),
         max_keys: Vec::new(),
@@ -127,7 +165,11 @@ fn fit_segments<K: Key>(data: &[K], epsilon: usize) -> SegmentTable<K> {
     let mut i = 1;
 
     while i < data.len() {
-        let dx = (data[i].to_i128().unwrap() - origin) as f64;
+        let key = data[i];
+        if key < data[i - 1] {
+            return Err(BuildError::UnsortedData);
+        }
+        let dx = (key.to_i128().unwrap() - origin) as f64;
         let dy = (i - start) as f64;
         if dx == 0.0 {
             if dy <= epsilon {
@@ -163,7 +205,7 @@ fn fit_segments<K: Key>(data: &[K], epsilon: usize) -> SegmentTable<K> {
         data.len() - 1,
         (slope_low, slope_high),
     );
-    segments
+    Ok(segments)
 }
 
 fn push_segment<K: Key>(
@@ -185,22 +227,25 @@ fn push_segment<K: Key>(
     } else {
         0.0
     };
-    let error = |(offset, &key): (usize, &K)| {
-        let delta = (key.to_i128().unwrap() - origin) as f64;
-        predict_index(delta, slope, start, end).abs_diff(start + offset)
-    };
-    let keys = &data[start..=end];
-    let max_error = if keys.len() >= 50_000 {
-        keys.par_iter().enumerate().map(error).max().unwrap_or(0)
-    } else {
-        keys.iter().enumerate().map(error).max().unwrap_or(0)
-    };
     table.min_keys.push(min_key);
     table.max_keys.push(max_key);
     table.slopes.push(slope);
     table.starts.push(start);
     table.ends.push(end + 1);
-    table.errors.push(max_error);
+}
+
+fn scan_error<K: Key>(keys: &[K], slope: f64, parallel: bool) -> usize {
+    let origin = keys[0].to_i128().unwrap();
+    let end = keys.len() - 1;
+    let error = |(offset, &key): (usize, &K)| {
+        let delta = (key.to_i128().unwrap() - origin) as f64;
+        predict_index(delta, slope, 0, end).abs_diff(offset)
+    };
+    if parallel {
+        keys.par_iter().enumerate().map(error).max().unwrap_or(0)
+    } else {
+        keys.iter().enumerate().map(error).max().unwrap_or(0)
+    }
 }
 
 #[inline]
@@ -252,7 +297,7 @@ mod tests {
         let keys: Vec<_> = (0..512_u64)
             .map(|n| n * 2 + (n / 256) * 1_000_000)
             .collect();
-        let model = Model::build(&keys, 4);
+        let model = Model::build(&keys, 4, None).unwrap();
         assert!((2..=DIRECT_SEGMENT_LIMIT).contains(&model.segment_count()));
         assert!(model.lookup.is_empty());
         for (i, &key) in keys.iter().enumerate() {

@@ -149,6 +149,14 @@ fn bench_build(c: &mut Criterion) {
     for pattern in PATTERNS {
         for size in SIZES {
             let data = dataset(pattern, size);
+            #[cfg(feature = "metrics")]
+            if size == 1_000_000 {
+                let (_, timings) = PGMIndex::try_new_profiled(data.clone(), EPSILON).unwrap();
+                eprintln!(
+                    "build_phases/{pattern}/{size}: fitting and validation {:?}, error scan {:?}, routing {:?}, key storage {:?}",
+                    timings.segmentation, timings.error_scan, timings.routing, timings.key_storage,
+                );
+            }
             let mut group = c.benchmark_group(format!("build/{pattern}/{size}"));
             group.throughput(Throughput::Elements(data.len() as u64));
             group.bench_function("pgm", |b| {

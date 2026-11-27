@@ -73,3 +73,38 @@ fn snapshot_round_trip_and_legacy_map_loading() {
         assert!(serde_json::from_str::<PGMIndex<u64>>(invalid).is_err());
     }
 }
+
+#[cfg(feature = "metrics")]
+#[test]
+fn profiled_construction_matches_the_normal_path() {
+    // Both dense runs are long enough to exercise the grouped error scan.
+    let data: Vec<_> = (0..240_000_u64)
+        .map(|n| {
+            if n < 120_000 {
+                n * 2
+            } else {
+                n * 2 + (1 << 60)
+            }
+        })
+        .collect();
+    let normal = PGMIndex::new(data.clone(), 32);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let (profiled, _) = pool
+        .install(|| PGMIndex::try_new_profiled(data.clone(), 32))
+        .unwrap();
+    assert_eq!(normal.segment_count(), profiled.segment_count());
+    let keys = [0, 123, 200_000, 555_555, (1 << 60) + 240_000, u64::MAX];
+    let expected = keys.map(|key| data.binary_search(&key).ok());
+    assert_eq!(profiled.get_many(&keys), expected);
+
+    let mut unsorted = data;
+    let last = unsorted.len() - 1;
+    unsorted.swap(last - 1, last);
+    assert_eq!(
+        PGMIndex::try_new_profiled(unsorted, 32).unwrap_err(),
+        BuildError::UnsortedData,
+    );
+}

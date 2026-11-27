@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{Bound, Range, RangeBounds};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 type Idx = usize;
 
@@ -85,6 +86,30 @@ impl fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
+/// Time spent in the main construction phases, excluding input creation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuildTimings {
+    /// Fitting the model and validating ascending key order.
+    pub segmentation: Duration,
+    /// Measuring prediction errors across the fitted segments.
+    pub error_scan: Duration,
+    /// Building the segment routing directory, if one is needed.
+    pub routing: Duration,
+    /// Moving the input keys to the index's shared storage.
+    pub key_storage: Duration,
+}
+
+fn measure_build<T>(elapsed: Option<&mut Duration>, run: impl FnOnce() -> T) -> T {
+    if let Some(elapsed) = elapsed {
+        let start = Instant::now();
+        let result = run();
+        *elapsed = start.elapsed();
+        result
+    } else {
+        run()
+    }
+}
+
 #[derive(Debug)]
 pub struct PGMIndex<K: Key> {
     epsilon: usize,
@@ -118,7 +143,7 @@ impl<K: Key> PGMIndex<K> {
 
     /// Build an index, returning an error for invalid input.
     pub fn try_new(data: Vec<K>, epsilon: usize) -> Result<Self, BuildError> {
-        Self::try_build(data, epsilon)
+        Self::try_build(data, epsilon, None)
     }
 
     /// Build an index using an existing shared slice without copying its keys.
@@ -126,12 +151,24 @@ impl<K: Key> PGMIndex<K> {
     /// The keys must be nonempty and sorted in ascending order, and epsilon
     /// must be positive.
     pub fn try_from_arc(data: Arc<[K]>, epsilon: usize) -> Result<Self, BuildError> {
-        Self::try_build(data, epsilon)
+        Self::try_build(data, epsilon, None)
+    }
+
+    /// Build an index and return the time spent in each construction phase.
+    #[cfg(feature = "metrics")]
+    pub fn try_new_profiled(
+        data: Vec<K>,
+        epsilon: usize,
+    ) -> Result<(Self, BuildTimings), BuildError> {
+        let mut timings = BuildTimings::default();
+        let index = Self::try_build(data, epsilon, Some(&mut timings))?;
+        Ok((index, timings))
     }
 
     fn try_build(
         data: impl AsRef<[K]> + Into<Arc<[K]>>,
         epsilon: usize,
+        mut timings: Option<&mut BuildTimings>,
     ) -> Result<Self, BuildError> {
         if epsilon == 0 {
             return Err(BuildError::ZeroEpsilon);
@@ -140,13 +177,8 @@ impl<K: Key> PGMIndex<K> {
         if keys.is_empty() {
             return Err(BuildError::EmptyData);
         }
-        if !keys.is_sorted() {
-            return Err(BuildError::UnsortedData);
-        }
-
-        let data = data.into();
-
-        let model = Arc::new(Model::build(&data, epsilon));
+        let model = Arc::new(Model::build(keys, epsilon, timings.as_deref_mut())?);
+        let data = measure_build(timings.map(|value| &mut value.key_storage), || data.into());
         Ok(Self {
             epsilon,
             data,
