@@ -161,7 +161,7 @@ pub struct PGMIndex<K: Key> {
     min_key_i128: i128,
     key_scale_shift: u32,
     #[cfg(feature = "metrics")]
-    metrics: std::sync::Mutex<MetricsTotals>,
+    metrics: std::sync::Mutex<LookupMetrics>,
 }
 
 impl<K: Key> Clone for PGMIndex<K> {
@@ -264,7 +264,7 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
             min_key_i128,
             key_scale_shift,
             #[cfg(feature = "metrics")]
-            metrics: std::sync::Mutex::new(MetricsTotals::default()),
+            metrics: std::sync::Mutex::new(LookupMetrics::default()),
         };
 
         #[cfg(debug_assertions)]
@@ -287,7 +287,7 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
         #[cfg(feature = "metrics")]
         let totals = self.metrics.lock().unwrap().clone();
         #[cfg(not(feature = "metrics"))]
-        let totals = MetricsTotals::default();
+        let totals = LookupMetrics::default();
         PGMStats {
             segments: self.segment_count(),
             avg_segment_size: self.avg_segment_size(),
@@ -615,9 +615,12 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
         idx
     }
 
-    #[inline(always)]
+    /// Find the position of an equal key, if one exists.
+    ///
+    /// If the key occurs more than once, any matching position may be returned.
+    #[inline]
     pub fn get(&self, key: K) -> Option<usize> {
-        self.get_internal(key, None)
+        self.lookup(key, None)
     }
 
     #[inline]
@@ -630,129 +633,89 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
         start..end
     }
 
-    #[inline(always)]
-    fn get_internal(&self, key: K, mut metrics: Option<&mut LocalMetrics>) -> Option<usize> {
-        self.get_internal_fast(key, &mut metrics)
-    }
-
-    #[inline(always)]
-    fn get_internal_fast(&self, key: K, metrics: &mut Option<&mut LocalMetrics>) -> Option<usize> {
-        if self.segment_min_key.is_empty() {
+    #[inline]
+    fn lookup(&self, key: K, mut metrics: Option<&mut LookupMetrics>) -> Option<usize> {
+        if key < self.data[0] || key > self.data[self.data.len() - 1] {
             return None;
         }
-        let sidx = self.find_segment_for_key_lut(key);
-        let i = self.predict_index(key, sidx);
 
-        let eps0 = self.epsilon;
-        let eps1 = self.segment_max_err[sidx].max(eps0);
-
-        let window = self.search_window(i, eps0);
-        if let Some(m) = metrics.as_mut() {
+        let segment = self.find_segment_for_key_lut(key);
+        let center = self.predict_index(key, segment);
+        let mut window = self.search_window(center, self.epsilon);
+        if let Some(m) = metrics.as_deref_mut() {
             m.window_probes_total += window.len();
         }
         if let Some(pos) = self.search_slice(&self.data[window.clone()], key) {
-            if let Some(m) = metrics.as_mut() {
+            if let Some(m) = metrics {
                 m.hits_in_window_queries += 1;
             }
             return Some(window.start + pos);
         }
 
-        if eps1 == eps0 {
-            return None;
+        let mut used_fallback = false;
+        let max_err = self.segment_max_err[segment];
+        if max_err > self.epsilon {
+            window = self.search_window(center, max_err);
+            used_fallback = true;
+            if let Some(pos) = self.search_slice(&self.data[window.clone()], key) {
+                if let Some(m) = metrics {
+                    m.fallback_used += 1;
+                }
+                return Some(window.start + pos);
+            }
         }
 
-        let window = self.search_window(i, eps1);
-        if let Some(m) = metrics.as_mut() {
+        // Sorted endpoints rule out one or both complements of the model window.
+        let outside = if key < self.data[window.start] {
+            0..window.start
+        } else if key > self.data[window.end - 1] {
+            window.end..self.data.len()
+        } else {
+            0..0
+        };
+        if let Some(m) = metrics
+            && (used_fallback || !outside.is_empty())
+        {
             m.fallback_used += 1;
         }
-        if let Some(pos) = self.search_slice(&self.data[window.clone()], key) {
-            return Some(window.start + pos);
-        }
-        None
+        self.data[outside.clone()]
+            .binary_search(&key)
+            .ok()
+            .map(|pos| outside.start + pos)
     }
 
-    /// Parallel batch lookup: returns positions for each key (None if absent).
-    pub fn get_many_parallel(&self, keys: &[K]) -> Vec<Option<usize>>
-    where
-        K: Sync,
-    {
-        #[cfg(feature = "metrics")]
-        let (_start_idx, results, metrics) = keys
-            .par_iter()
-            .enumerate()
-            .fold(
-                || (usize::MAX, Vec::new(), LocalMetrics::default()),
-                |mut acc, (idx, &k)| {
-                    if acc.0 == usize::MAX {
-                        acc.0 = idx;
-                    }
-                    let res = self.get_internal_fast(k, &mut Some(&mut acc.2));
-                    acc.1.push(res);
-                    acc
-                },
-            )
-            .reduce(
-                || (usize::MAX, Vec::new(), LocalMetrics::default()),
-                |a, b| {
-                    if a.0 == usize::MAX {
-                        return b;
-                    }
-                    if b.0 == usize::MAX {
-                        return a;
-                    }
-                    if a.0 <= b.0 {
-                        let mut v = a.1;
-                        v.extend(b.1);
-                        (
-                            a.0,
-                            v,
-                            LocalMetrics {
-                                hits_in_window_queries: a.2.hits_in_window_queries
-                                    + b.2.hits_in_window_queries,
-                                window_probes_total: a.2.window_probes_total
-                                    + b.2.window_probes_total,
-                                fallback_used: a.2.fallback_used + b.2.fallback_used,
-                            },
-                        )
-                    } else {
-                        let mut v = b.1;
-                        v.extend(a.1);
-                        (
-                            b.0,
-                            v,
-                            LocalMetrics {
-                                hits_in_window_queries: a.2.hits_in_window_queries
-                                    + b.2.hits_in_window_queries,
-                                window_probes_total: a.2.window_probes_total
-                                    + b.2.window_probes_total,
-                                fallback_used: a.2.fallback_used + b.2.fallback_used,
-                            },
-                        )
-                    }
-                },
-            );
+    /// Look up keys in parallel, preserving their input order.
+    pub fn get_many_parallel(&self, keys: &[K]) -> Vec<Option<usize>> {
         #[cfg(feature = "metrics")]
         {
+            let mut results = vec![None; keys.len()];
+            let metrics = results
+                .par_iter_mut()
+                .zip(keys)
+                .fold(LookupMetrics::default, |mut local, (result, &key)| {
+                    *result = self.lookup(key, Some(&mut local));
+                    local
+                })
+                .reduce(LookupMetrics::default, LookupMetrics::merge);
             self.add_metrics(metrics);
             results
         }
         #[cfg(not(feature = "metrics"))]
         {
-            keys.par_iter()
-                .map(|&k| self.get_internal_fast(k, &mut None))
-                .collect()
+            keys.par_iter().map(|&key| self.get(key)).collect()
         }
     }
 
+    /// Look up keys sequentially, preserving their input order.
     pub fn get_many(&self, keys: &[K]) -> Vec<Option<usize>> {
         let mut out = Vec::with_capacity(keys.len());
         #[cfg(feature = "metrics")]
-        let mut local = LocalMetrics::default();
+        let mut local = LookupMetrics::default();
         for &k in keys {
             #[cfg(feature = "metrics")]
-            let res = self.get_internal_fast(k, &mut Some(&mut local));
+            let res = self.lookup(k, Some(&mut local));
             #[cfg(not(feature = "metrics"))]
-            let res = self.get_internal_fast(k, &mut None);
+            let res = self.get(k);
             out.push(res);
         }
         #[cfg(feature = "metrics")]
@@ -771,27 +734,17 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
         let (hits, metrics) = keys
             .par_iter()
             .fold(
-                || (0usize, LocalMetrics::default()),
+                || (0usize, LookupMetrics::default()),
                 |mut acc, &k| {
-                    if self.get_internal_fast(k, &mut Some(&mut acc.1)).is_some() {
+                    if self.lookup(k, Some(&mut acc.1)).is_some() {
                         acc.0 += 1;
                     }
                     acc
                 },
             )
             .reduce(
-                || (0usize, LocalMetrics::default()),
-                |a, b| {
-                    (
-                        a.0 + b.0,
-                        LocalMetrics {
-                            hits_in_window_queries: a.1.hits_in_window_queries
-                                + b.1.hits_in_window_queries,
-                            window_probes_total: a.1.window_probes_total + b.1.window_probes_total,
-                            fallback_used: a.1.fallback_used + b.1.fallback_used,
-                        },
-                    )
-                },
+                || (0usize, LookupMetrics::default()),
+                |a, b| (a.0 + b.0, a.1.merge(b.1)),
             );
         #[cfg(feature = "metrics")]
         {
@@ -800,25 +753,26 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
         }
         #[cfg(not(feature = "metrics"))]
         {
-            keys.par_iter()
-                .filter(|&&k| self.get_internal_fast(k, &mut None).is_some())
-                .count()
+            keys.par_iter().filter(|&&k| self.get(k).is_some()).count()
         }
     }
 }
 
 #[derive(Clone, Default, Debug)]
-struct MetricsTotals {
+struct LookupMetrics {
     hits_in_window_queries: usize,
     window_probes_total: usize,
     fallback_used: usize,
 }
 
-#[derive(Clone, Default)]
-struct LocalMetrics {
-    hits_in_window_queries: usize,
-    window_probes_total: usize,
-    fallback_used: usize,
+#[cfg(feature = "metrics")]
+impl LookupMetrics {
+    fn merge(mut self, other: Self) -> Self {
+        self.hits_in_window_queries += other.hits_in_window_queries;
+        self.window_probes_total += other.window_probes_total;
+        self.fallback_used += other.fallback_used;
+        self
+    }
 }
 
 #[allow(private_bounds)]
@@ -857,26 +811,15 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
     }
 
     #[cfg(feature = "metrics")]
-    fn add_metrics(&self, local: LocalMetrics) {
+    fn add_metrics(&self, local: LookupMetrics) {
         let mut totals = self.metrics.lock().unwrap();
-        totals.hits_in_window_queries += local.hits_in_window_queries;
-        totals.window_probes_total += local.window_probes_total;
-        totals.fallback_used += local.fallback_used;
+        *totals = std::mem::take(&mut *totals).merge(local);
     }
 
     #[cfg(debug_assertions)]
     fn verify_segments_debug(&self) {
-        let eps = self.epsilon;
         for (seg_idx, seg) in self.segments.iter().enumerate() {
             let max_err = self.segment_max_err[seg_idx];
-            debug_assert!(
-                max_err <= eps,
-                "segment_max_err {} exceeds epsilon {} at segment {}",
-                max_err,
-                eps,
-                seg_idx
-            );
-
             let start = seg.start_idx;
             let end = seg.end_idx.saturating_sub(1);
             if start > end {
@@ -888,18 +831,8 @@ impl<K: Key + WindowSearch> PGMIndex<K> {
             for s in 0..samples {
                 let idx = start + (s * len / samples);
                 let key = self.data[idx];
-                let x = self.key_delta_f64(key);
-                let pred = seg.slope * x + seg.intercept;
-                let pred = pred.clamp(seg.start_idx as f64, (seg.end_idx - 1) as f64);
-                let err = (pred - (idx as f64)).abs();
-                debug_assert!(
-                    err <= (eps as f64 + 1e-6),
-                    "segment {} violates epsilon: err={} eps={} idx={}",
-                    seg_idx,
-                    err,
-                    eps,
-                    idx
-                );
+                let pred = self.predict_index(key, seg_idx);
+                debug_assert!(pred.abs_diff(idx) <= max_err);
             }
         }
     }

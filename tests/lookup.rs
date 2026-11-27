@@ -1,0 +1,60 @@
+use pgm_index::PGMIndex;
+use rand::{Rng, SeedableRng, rngs::StdRng};
+
+fn check_results<K: Ord + Copy + std::fmt::Debug>(
+    data: &[K],
+    queries: &[K],
+    results: &[Option<usize>],
+) {
+    assert_eq!(results.len(), queries.len());
+    for (&query, &position) in queries.iter().zip(results) {
+        assert_eq!(
+            position.map(|index| data[index]),
+            data.binary_search(&query).ok().map(|index| data[index]),
+            "lookup for {query:?}",
+        );
+    }
+}
+
+#[test]
+fn lookup_paths_match_binary_search_for_irregular_unsigned_keys() {
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut data = vec![0, 1, 2, u64::MAX - 2, u64::MAX - 1, u64::MAX];
+    data.extend((0..1500).map(|_| rng.r#gen::<u64>()));
+    data.extend((0..500).map(|i| i / 8));
+    data.extend(std::iter::repeat_n(1 << 63, 80));
+    data.sort_unstable();
+    let mut queries = Vec::new();
+    for &key in &data {
+        queries.extend([key, key.saturating_sub(1), key.saturating_add(1)]);
+    }
+    use rand::seq::SliceRandom;
+    queries.shuffle(&mut rng);
+    let expected_hits = queries
+        .iter()
+        .filter(|key| data.binary_search(key).is_ok())
+        .count();
+
+    for epsilon in [1, 16, 32, 128, usize::MAX] {
+        let index = PGMIndex::new(data.clone(), epsilon);
+        let single: Vec<_> = queries.iter().map(|&key| index.get(key)).collect();
+        check_results(&data, &queries, &single);
+        assert_eq!(index.get_many(&queries), single);
+        assert_eq!(index.get_many_parallel(&queries), single);
+        assert_eq!(index.count_hits_parallel(&queries), expected_hits);
+        assert!(index.get_many_parallel(&[]).is_empty());
+    }
+}
+
+#[test]
+fn signed_and_u32_lookups_match_binary_search() {
+    let signed = [i64::MIN, i64::MIN + 1, -100, -2, -2, -1, 0, 2, i64::MAX];
+    let queries = [i64::MIN, i64::MIN + 2, -101, -100, -2, -1, 0, 1, i64::MAX];
+    let index = PGMIndex::new(signed.to_vec(), 1);
+    check_results(&signed, &queries, &index.get_many(&queries));
+
+    let unsigned: Vec<u32> = (0..600).map(|n| u32::MAX - (600 - n) * 7).collect();
+    let queries = [0, unsigned[0], unsigned[81], unsigned[82] + 1, u32::MAX];
+    let index = PGMIndex::new(unsigned.clone(), 32);
+    check_results(&unsigned, &queries, &index.get_many(&queries));
+}
