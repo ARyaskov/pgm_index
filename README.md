@@ -86,6 +86,18 @@ Loading builds and validates a fresh model. Legacy JSON snapshots still load. Fo
 legacy binary snapshots, open them with the previous version and export the sorted keys
 and epsilon before upgrading.
 
+## Releasing
+
+Set the package version in `Cargo.toml` and push the matching stable tag, such as
+`v0.4.0`, or publish a GitHub Release for that tag. The workflow verifies the
+tagged source and publishes it to crates.io. A tag push also creates a GitHub
+Release after publication. An existing crate version is skipped on reruns.
+
+Configure [Trusted Publishing](https://crates.io/crates/pgm_index/settings) for
+the `pgm_index` crate with GitHub owner `ARyaskov`, repository `pgm_index`, and
+workflow filename `release-on-tag.yml`. Leave the environment field blank.
+The workflow uses a short-lived OIDC token.
+
 ## License
 
 MIT
